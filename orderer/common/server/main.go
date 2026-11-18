@@ -43,6 +43,7 @@ import (
 	"github.com/hyperledger/fabric/orderer/common/multichannel"
 	"github.com/hyperledger/fabric/orderer/consensus"
 	"github.com/hyperledger/fabric/orderer/consensus/etcdraft"
+	"github.com/hyperledger/fabric/orderer/consensus/skeen"
 	"github.com/hyperledger/fabric/orderer/consensus/smartbft"
 	"github.com/hyperledger/fabric/protoutil"
 	"go.uber.org/zap/zapcore"
@@ -371,6 +372,7 @@ func configureClusterListener(conf *localconfig.TopLevel, generalConf comm.Serve
 		clientRootCAs = append(clientRootCAs, rootCACert)
 	}
 
+	clusterTLS := os.Getenv("ORDERER_CLUSTER_NOTLS") != "1"
 	serverConf := comm.ServerConfig{
 		StreamInterceptors: generalConf.StreamInterceptors,
 		UnaryInterceptors:  generalConf.UnaryInterceptors,
@@ -382,9 +384,9 @@ func configureClusterListener(conf *localconfig.TopLevel, generalConf comm.Serve
 			TimeShift:         conf.General.Cluster.TLSHandshakeTimeShift,
 			CipherSuites:      comm.DefaultTLSCipherSuites,
 			ClientRootCAs:     clientRootCAs,
-			RequireClientCert: true,
+			RequireClientCert: clusterTLS,
 			Certificate:       cert,
-			UseTLS:            true,
+			UseTLS:            clusterTLS,
 			Key:               key,
 		},
 	}
@@ -446,12 +448,12 @@ func initializeClusterClientConfig(conf *localconfig.TopLevel) (comm.ClientConfi
 
 	cc.SecOpts = comm.SecureOptions{
 		TimeShift:         timeShift,
-		RequireClientCert: true,
+		RequireClientCert: os.Getenv("ORDERER_CLUSTER_NOTLS") != "1",
 		CipherSuites:      comm.DefaultTLSCipherSuites,
 		ServerRootCAs:     serverRootCAs,
 		Certificate:       certBytes,
 		Key:               keyBytes,
-		UseTLS:            true,
+		UseTLS:            os.Getenv("ORDERER_CLUSTER_NOTLS") != "1",
 	}
 
 	if conf.General.Backoff.BaseDelay > 0 ||
@@ -634,8 +636,14 @@ func initializeMultichannelRegistrar(
 	// the orderer can start without channels at all and have an initialized cluster type consenter
 	etcdraftConsenter, clusterMetrics := etcdraft.New(clusterDialer, conf, srvConf, srv, registrar, metricsProvider, bccsp)
 	consenters["etcdraft"] = etcdraftConsenter
-	consenters["BFT"] = smartbft.New(dpmr.Registry(), signer, clusterDialer, conf, srvConf, srv, registrar, metricsProvider, clusterMetrics, bccsp)
-
+	smartBFTConsenter := smartbft.New(dpmr.Registry(), signer, clusterDialer, conf, srvConf, srv, registrar, metricsProvider, clusterMetrics, bccsp)
+	consenters["BFT"] = smartBFTConsenter
+	// O consenter skeen recebe referências aos consenters SmartBFT e etcdraft
+	// reais para poder delegar a replicação intra-shard a eles
+	// (SKEEN_BFT_ENGINE=smartbft / SKEEN_CFT_ENGINE=etcdraft) quando o canal
+	// do shard tiver ConsenterMapping/SmartBFT ou EtcdRaft no config (ver
+	// encoder.go case "skeen" e skeen.chain.innerChain).
+	consenters["skeen"] = skeen.New(smartBFTConsenter, etcdraftConsenter)
 	registrar.Initialize(consenters)
 	return registrar
 }

@@ -321,6 +321,78 @@ func (org *Organization) completeInitialization(configDir string) {
 	translatePaths(configDir, org)
 }
 
+// completeEtcdRaftInitialization aplica os defaults e validações do bloco
+// EtcdRaft (Options, Consenters, tradução de caminhos de certificado).
+// Extraído para ser reaproveitado tanto pelo case EtcdRaft (OrdererType
+// nativo) quanto pelo case "skeen" quando o perfil delega a replicação
+// intra-shard ao etcdraft real (ver encoder.go case "skeen").
+func completeEtcdRaftInitialization(ord *Orderer, configDir string) {
+	if ord.EtcdRaft.Options == nil {
+		logger.Infof("Orderer.EtcdRaft.Options unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options)
+		ord.EtcdRaft.Options = genesisDefaults.Orderer.EtcdRaft.Options
+	}
+second_loop:
+	for {
+		switch {
+		case ord.EtcdRaft.Options.TickInterval == "":
+			logger.Infof("Orderer.EtcdRaft.Options.TickInterval unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.TickInterval)
+			ord.EtcdRaft.Options.TickInterval = genesisDefaults.Orderer.EtcdRaft.Options.TickInterval
+
+		case ord.EtcdRaft.Options.ElectionTick == 0:
+			logger.Infof("Orderer.EtcdRaft.Options.ElectionTick unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.ElectionTick)
+			ord.EtcdRaft.Options.ElectionTick = genesisDefaults.Orderer.EtcdRaft.Options.ElectionTick
+
+		case ord.EtcdRaft.Options.HeartbeatTick == 0:
+			logger.Infof("Orderer.EtcdRaft.Options.HeartbeatTick unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.HeartbeatTick)
+			ord.EtcdRaft.Options.HeartbeatTick = genesisDefaults.Orderer.EtcdRaft.Options.HeartbeatTick
+
+		case ord.EtcdRaft.Options.MaxInflightBlocks == 0:
+			logger.Infof("Orderer.EtcdRaft.Options.MaxInflightBlocks unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.MaxInflightBlocks)
+			ord.EtcdRaft.Options.MaxInflightBlocks = genesisDefaults.Orderer.EtcdRaft.Options.MaxInflightBlocks
+
+		case ord.EtcdRaft.Options.SnapshotIntervalSize == 0:
+			logger.Infof("Orderer.EtcdRaft.Options.SnapshotIntervalSize unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.SnapshotIntervalSize)
+			ord.EtcdRaft.Options.SnapshotIntervalSize = genesisDefaults.Orderer.EtcdRaft.Options.SnapshotIntervalSize
+
+		case len(ord.EtcdRaft.Consenters) == 0:
+			logger.Panicf("%s configuration did not specify any consenter", EtcdRaft)
+
+		default:
+			break second_loop
+		}
+	}
+
+	if _, err := time.ParseDuration(ord.EtcdRaft.Options.TickInterval); err != nil {
+		logger.Panicf("Etcdraft TickInterval (%s) must be in time duration format", ord.EtcdRaft.Options.TickInterval)
+	}
+
+	// validate the specified members for Options
+	if ord.EtcdRaft.Options.ElectionTick <= ord.EtcdRaft.Options.HeartbeatTick {
+		logger.Panicf("election tick must be greater than heartbeat tick")
+	}
+
+	for _, c := range ord.EtcdRaft.GetConsenters() {
+		if c.Host == "" {
+			logger.Panicf("consenter info in %s configuration did not specify host", EtcdRaft)
+		}
+		if c.Port == 0 {
+			logger.Panicf("consenter info in %s configuration did not specify port", EtcdRaft)
+		}
+		if c.ClientTlsCert == nil {
+			logger.Panicf("consenter info in %s configuration did not specify client TLS cert", EtcdRaft)
+		}
+		if c.ServerTlsCert == nil {
+			logger.Panicf("consenter info in %s configuration did not specify server TLS cert", EtcdRaft)
+		}
+		clientCertPath := string(c.GetClientTlsCert())
+		cf.TranslatePathInPlace(configDir, &clientCertPath)
+		c.ClientTlsCert = []byte(clientCertPath)
+		serverCertPath := string(c.GetServerTlsCert())
+		cf.TranslatePathInPlace(configDir, &serverCertPath)
+		c.ServerTlsCert = []byte(serverCertPath)
+	}
+}
+
 func (ord *Orderer) completeInitialization(configDir string) {
 loop:
 	for {
@@ -349,76 +421,24 @@ loop:
 	// Additional, consensus type-dependent initialization goes here
 	// Also using this to panic on unknown orderer type.
 	switch ord.OrdererType {
+
+	case "skeen":
+		// Skeen puro/CFT/BFT simplificados não exigem configurações extras.
+		// Skeen-CFT-real (delega replicação intra-shard ao etcdraft nativo,
+		// ver encoder.go case "skeen" e skeen.chain.innerChain) fornece um
+		// bloco EtcdRaft real no perfil — quando presente, aplica os mesmos
+		// defaults/validações que o case EtcdRaft abaixo aplicaria.
+		if ord.EtcdRaft != nil {
+			completeEtcdRaftInitialization(ord, configDir)
+		}
+
 	case "solo":
 		// nothing to be done here
 	case EtcdRaft:
 		if ord.EtcdRaft == nil {
 			logger.Panicf("%s configuration missing", EtcdRaft)
 		}
-		if ord.EtcdRaft.Options == nil {
-			logger.Infof("Orderer.EtcdRaft.Options unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options)
-			ord.EtcdRaft.Options = genesisDefaults.Orderer.EtcdRaft.Options
-		}
-	second_loop:
-		for {
-			switch {
-			case ord.EtcdRaft.Options.TickInterval == "":
-				logger.Infof("Orderer.EtcdRaft.Options.TickInterval unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.TickInterval)
-				ord.EtcdRaft.Options.TickInterval = genesisDefaults.Orderer.EtcdRaft.Options.TickInterval
-
-			case ord.EtcdRaft.Options.ElectionTick == 0:
-				logger.Infof("Orderer.EtcdRaft.Options.ElectionTick unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.ElectionTick)
-				ord.EtcdRaft.Options.ElectionTick = genesisDefaults.Orderer.EtcdRaft.Options.ElectionTick
-
-			case ord.EtcdRaft.Options.HeartbeatTick == 0:
-				logger.Infof("Orderer.EtcdRaft.Options.HeartbeatTick unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.HeartbeatTick)
-				ord.EtcdRaft.Options.HeartbeatTick = genesisDefaults.Orderer.EtcdRaft.Options.HeartbeatTick
-
-			case ord.EtcdRaft.Options.MaxInflightBlocks == 0:
-				logger.Infof("Orderer.EtcdRaft.Options.MaxInflightBlocks unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.MaxInflightBlocks)
-				ord.EtcdRaft.Options.MaxInflightBlocks = genesisDefaults.Orderer.EtcdRaft.Options.MaxInflightBlocks
-
-			case ord.EtcdRaft.Options.SnapshotIntervalSize == 0:
-				logger.Infof("Orderer.EtcdRaft.Options.SnapshotIntervalSize unset, setting to %v", genesisDefaults.Orderer.EtcdRaft.Options.SnapshotIntervalSize)
-				ord.EtcdRaft.Options.SnapshotIntervalSize = genesisDefaults.Orderer.EtcdRaft.Options.SnapshotIntervalSize
-
-			case len(ord.EtcdRaft.Consenters) == 0:
-				logger.Panicf("%s configuration did not specify any consenter", EtcdRaft)
-
-			default:
-				break second_loop
-			}
-		}
-
-		if _, err := time.ParseDuration(ord.EtcdRaft.Options.TickInterval); err != nil {
-			logger.Panicf("Etcdraft TickInterval (%s) must be in time duration format", ord.EtcdRaft.Options.TickInterval)
-		}
-
-		// validate the specified members for Options
-		if ord.EtcdRaft.Options.ElectionTick <= ord.EtcdRaft.Options.HeartbeatTick {
-			logger.Panicf("election tick must be greater than heartbeat tick")
-		}
-
-		for _, c := range ord.EtcdRaft.GetConsenters() {
-			if c.Host == "" {
-				logger.Panicf("consenter info in %s configuration did not specify host", EtcdRaft)
-			}
-			if c.Port == 0 {
-				logger.Panicf("consenter info in %s configuration did not specify port", EtcdRaft)
-			}
-			if c.ClientTlsCert == nil {
-				logger.Panicf("consenter info in %s configuration did not specify client TLS cert", EtcdRaft)
-			}
-			if c.ServerTlsCert == nil {
-				logger.Panicf("consenter info in %s configuration did not specify server TLS cert", EtcdRaft)
-			}
-			clientCertPath := string(c.GetClientTlsCert())
-			cf.TranslatePathInPlace(configDir, &clientCertPath)
-			c.ClientTlsCert = []byte(clientCertPath)
-			serverCertPath := string(c.GetServerTlsCert())
-			cf.TranslatePathInPlace(configDir, &serverCertPath)
-			c.ServerTlsCert = []byte(serverCertPath)
-		}
+		completeEtcdRaftInitialization(ord, configDir)
 	case BFT:
 		if ord.SmartBFT == nil {
 			logger.Infof("Orderer.SmartBFT.Options unset, setting to %v", genesisDefaults.Orderer.SmartBFT)
@@ -453,9 +473,11 @@ loop:
 			cf.TranslatePathInPlace(configDir, &c.ServerTLSCert)
 			cf.TranslatePathInPlace(configDir, &c.Identity)
 		}
+
 	default:
 		logger.Panicf("unknown orderer type: %s", ord.OrdererType)
 	}
+
 }
 
 func translatePaths(configDir string, org *Organization) {

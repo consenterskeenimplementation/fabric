@@ -586,6 +586,14 @@ func (c *BFTChain) GetLeaderID() uint64 {
 	return c.consensus.GetLeaderID()
 }
 
+// IsLeader reports whether this node is currently the SmartBFT leader
+// (proposer of the current view) for this chain. Read-only, additive
+// accessor (added for Skeen's dynamic coordinator selection, mirroring
+// etcdraft.Chain.IsLeader) — does not alter any consensus behavior.
+func (c *BFTChain) IsLeader() bool {
+	return c.consensus.GetLeaderID() == c.Config.SelfID
+}
+
 func (c *BFTChain) reportIsLeader() {
 	leaderID := c.consensus.GetLeaderID()
 	c.Metrics.LeaderID.Set(float64(leaderID))

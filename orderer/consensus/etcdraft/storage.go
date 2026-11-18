@@ -204,6 +204,10 @@ func createOrReadWAL(lg *flogging.FabricLogger, walDir string, snapshot *raftpb.
 		if w, err = wal.Open(lg.Zap(), walDir, walsnap); err != nil {
 			return nil, st, nil, errors.Errorf("failed to open WAL: %s", err)
 		}
+		if os.Getenv("SKEEN_NOFSYNC") == "1" {
+			// SOMENTE diagnostico de desempenho: desliga o fsync do WAL do Raft; sem durabilidade.
+			w.SetUnsafeNoFsync()
+		}
 
 		if _, st, ents, err = w.ReadAll(); err != nil {
 			lg.Warnf("Failed to read WAL: %s", err)

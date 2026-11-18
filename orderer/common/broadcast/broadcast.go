@@ -15,6 +15,7 @@ import (
 	ab "github.com/hyperledger/fabric-protos-go-apiv2/orderer"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/orderer/common/msgprocessor"
+	"github.com/hyperledger/fabric/orderer/common/txtiming"
 	"github.com/pkg/errors"
 )
 
@@ -158,6 +159,7 @@ func (bh *Handler) ProcessMessage(msg *cb.Envelope, addr string) (resp *ab.Broad
 
 	if !isConfig {
 		logger.Debugf("[channel: %s] Broadcast is processing normal message from %s with txid '%s' of type %s", chdr.ChannelId, addr, chdr.TxId, cb.HeaderType_name[chdr.Type])
+		txtiming.RecordOrder(chdr.ChannelId, chdr.TxId)
 
 		configSeq, err := processor.ProcessNormalMsg(msg)
 		if err != nil {

@@ -35,12 +35,22 @@ func (w *blockfileWriter) truncateFile(targetSize int) error {
 	return nil
 }
 
+// skeenNoFsync: SOMENTE diagnostico de desempenho (SKEEN_NOFSYNC=1) — desliga o fsync do ledger; sem durabilidade.
+var skeenNoFsync = os.Getenv("SKEEN_NOFSYNC") == "1"
+
+// skeenNoWrite: SOMENTE diagnostico de desempenho (SKEEN_NOWRITE=1) — pula a escrita do
+// ledger por completo (nem write() nem fsync()); sem durabilidade nenhuma.
+var skeenNoWrite = os.Getenv("SKEEN_NOWRITE") == "1"
+
 func (w *blockfileWriter) append(b []byte, sync bool) error {
+	if skeenNoWrite {
+		return nil
+	}
 	_, err := w.file.Write(b)
 	if err != nil {
 		return err
 	}
-	if sync {
+	if sync && !skeenNoFsync {
 		return w.file.Sync()
 	}
 	return nil

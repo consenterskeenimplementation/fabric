@@ -228,6 +228,38 @@ func NewOrdererGroup(conf *genesisconfig.Orderer, channelCapabilities map[string
 		conf.SmartBFT.LeaderRotation = smartbft.Options_ROTATION_OFF
 		// Overwrite policy manually by computing it from the consenters
 		policies.EncodeBFTBlockVerificationPolicy(consenterProtos, ordererGroup)
+	case "skeen":
+		// Skeen-BFT sobre motor SmartBFT real: quando o perfil fornece um
+		// ConsenterMapping (shard configurado para delegar a replicação
+		// intra-shard ao SmartBFT nativo), injeta os mesmos metadados que o
+		// case ConsensusTypeBFT injetaria — Orderers (ConsenterMapping) e
+		// SmartBFT Options — para que orderer/consensus/smartbft.HandleChain
+		// (chamado de dentro do consenter skeen) encontre a config que espera.
+		// Perfis skeen sem ConsenterMapping (skeen puro / skeen-CFT) seguem
+		// sem metadados extras, como antes.
+		if len(conf.ConsenterMapping) > 0 {
+			consenterProtos, err := consenterProtosFromConfig(conf.ConsenterMapping)
+			if err != nil {
+				return nil, errors.Errorf("cannot load consenter config for orderer type %s: %s", conf.OrdererType, err)
+			}
+			addValue(ordererGroup, channelconfig.OrderersValue(consenterProtos), channelconfig.AdminsPolicyKey)
+			if consensusMetadata, err = channelconfig.MarshalBFTOptions(conf.SmartBFT); err != nil {
+				return nil, errors.Errorf("consenter options read failed with error %s for orderer type %s", err, conf.OrdererType)
+			}
+			conf.SmartBFT.LeaderRotation = smartbft.Options_ROTATION_OFF
+			policies.EncodeBFTBlockVerificationPolicy(consenterProtos, ordererGroup)
+		}
+		// Skeen-CFT sobre motor etcdraft real: quando o perfil fornece um bloco
+		// EtcdRaft (shard configurado para delegar a replicação intra-shard ao
+		// etcdraft nativo), injeta os mesmos metadados que o case
+		// ConsensusTypeEtcdRaft injetaria. Ao contrário do BFT, o etcdraft não
+		// precisa de um valor Orderers (ConsenterMapping) separado — a lista de
+		// consenters já vai embutida nos metadados do próprio ConsensusType.
+		if conf.EtcdRaft != nil && len(conf.EtcdRaft.Consenters) > 0 {
+			if consensusMetadata, err = channelconfig.MarshalEtcdRaftMetadata(conf.EtcdRaft); err != nil {
+				return nil, errors.Errorf("cannot marshal metadata for orderer type %s: %s", conf.OrdererType, err)
+			}
+		}
 	default:
 		return nil, errors.Errorf("unknown orderer type: %s", conf.OrdererType)
 	}

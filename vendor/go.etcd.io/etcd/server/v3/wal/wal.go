@@ -912,9 +912,17 @@ func (w *WAL) saveState(s *raftpb.HardState) error {
 	return w.encoder.encode(rec)
 }
 
+// skeenWALNoWrite: SOMENTE diagnostico de desempenho (SKEEN_WAL_NO_WRITE=1) — pula o Save()
+// do WAL do etcdraft por completo (nem encode/write nem fsync); sem durabilidade nenhuma.
+var skeenWALNoWrite = os.Getenv("SKEEN_WAL_NO_WRITE") == "1"
+
 func (w *WAL) Save(st raftpb.HardState, ents []raftpb.Entry) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if skeenWALNoWrite {
+		return nil
+	}
 
 	// short cut, do not call sync
 	if raft.IsEmptyHardState(st) && len(ents) == 0 {

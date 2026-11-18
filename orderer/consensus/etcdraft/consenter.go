@@ -77,6 +77,16 @@ func (c *Consenter) TargetChannel(message proto.Message) string {
 	}
 }
 
+// InnerCFTChainHolder is implemented by consenters (e.g. skeen) that wrap a
+// real *Chain internally to delegate intra-group replication to it, while
+// using their own logic for anything above that (e.g. cross-shard ordering).
+// ReceiverByChain uses it so cluster RPC messages (Step) reach the real
+// etcdraft Chain even when it isn't the chain registered directly with the
+// multichannel registrar/ChainManager.
+type InnerCFTChainHolder interface {
+	InnerCFTChain() consensus.Chain
+}
+
 // ReceiverByChain returns the MessageReceiver for the given channelID or nil
 // if not found.
 func (c *Consenter) ReceiverByChain(channelID string) MessageReceiver {
@@ -86,6 +96,11 @@ func (c *Consenter) ReceiverByChain(channelID string) MessageReceiver {
 	}
 	if etcdRaftChain, isEtcdRaftChain := chain.(*Chain); isEtcdRaftChain {
 		return etcdRaftChain
+	}
+	if holder, ok := chain.(InnerCFTChainHolder); ok {
+		if etcdRaftChain, isEtcdRaftChain := holder.InnerCFTChain().(*Chain); isEtcdRaftChain {
+			return etcdRaftChain
+		}
 	}
 	c.Logger.Warningf("Chain %s is of type %v and not etcdraft.Chain", channelID, reflect.TypeOf(chain))
 	return nil

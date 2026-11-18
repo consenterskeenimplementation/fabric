@@ -22,6 +22,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// skeenSmartBFTNoFsync: SOMENTE diagnostico de desempenho (SKEEN_SMARTBFT_WAL_NO_FSYNC=1) — desliga o fsync do WAL do SmartBFT; sem durabilidade.
+var skeenSmartBFTNoFsync = os.Getenv("SKEEN_SMARTBFT_WAL_NO_FSYNC") == "1"
+
 const (
 	walFileSuffix   string = ".wal"
 	walFileTemplate        = "%016x" + walFileSuffix
@@ -416,7 +419,14 @@ func (w *WriteAheadLogFile) Append(data []byte, truncateTo bool) error {
 	return w.append(record)
 }
 
+// skeenSmartBFTNoWrite: SOMENTE diagnostico (SKEEN_SMARTBFT_WAL_NO_WRITE=1) — pula o append
+// por registro do WAL do SmartBFT por completo (nem write nem fsync); sem durabilidade.
+var skeenSmartBFTNoWrite = os.Getenv("SKEEN_SMARTBFT_WAL_NO_WRITE") == "1"
+
 func (w *WriteAheadLogFile) append(record *protos.LogRecord) error {
+	if skeenSmartBFTNoWrite {
+		return nil
+	}
 	if w.dirFile == nil {
 		return os.ErrClosed
 	}
@@ -466,9 +476,11 @@ func (w *WriteAheadLogFile) append(record *protos.LogRecord) error {
 		return fmt.Errorf("wal: failed to write payload bytes: %w", err)
 	}
 
-	err = w.logFile.Sync()
-	if err != nil {
-		return fmt.Errorf("wal: failed to Sync log file: %w", err)
+	if !skeenSmartBFTNoFsync {
+		err = w.logFile.Sync()
+		if err != nil {
+			return fmt.Errorf("wal: failed to Sync log file: %w", err)
+		}
 	}
 
 	w.crc = dataCRC
@@ -747,9 +759,11 @@ func (w *WriteAheadLogFile) saveCRC() error {
 		return fmt.Errorf("wal: failed to write crc-anchor payload bytes: %w", err)
 	}
 
-	err = w.logFile.Sync()
-	if err != nil {
-		return fmt.Errorf("wal: failed to Sync: %w", err)
+	if !skeenSmartBFTNoFsync {
+		err = w.logFile.Sync()
+		if err != nil {
+			return fmt.Errorf("wal: failed to Sync: %w", err)
+		}
 	}
 
 	w.logger.Debugf("CRC-Anchor %08X written to file: %s, at offset %d, size=%d", w.crc, w.logFile.Name(), offset, nh+nb)

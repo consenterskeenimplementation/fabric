@@ -157,6 +157,16 @@ func New(
 	return consenter
 }
 
+// InnerBFTChainHolder is implemented by consenters (e.g. skeen) that wrap a
+// real *BFTChain internally to delegate intra-group replication to it, while
+// using their own logic for anything above that (e.g. cross-shard ordering).
+// ReceiverByChain uses it so cluster RPC messages (Step/ConsensusRequest)
+// reach the real BFTChain even when it isn't the chain registered directly
+// with the multichannel registrar.
+type InnerBFTChainHolder interface {
+	InnerBFTChain() consensus.Chain
+}
+
 // ReceiverByChain returns the MessageReceiver for the given channelID or nil if not found.
 func (c *Consenter) ReceiverByChain(channelID string) MessageReceiver {
 	cs := c.Chains.GetChain(channelID)
@@ -168,6 +178,11 @@ func (c *Consenter) ReceiverByChain(channelID string) MessageReceiver {
 	}
 	if smartBFTChain, isBFTSmart := cs.Chain.(*BFTChain); isBFTSmart {
 		return smartBFTChain
+	}
+	if holder, ok := cs.Chain.(InnerBFTChainHolder); ok {
+		if smartBFTChain, isBFTSmart := holder.InnerBFTChain().(*BFTChain); isBFTSmart {
+			return smartBFTChain
+		}
 	}
 	c.Logger.Warningf("Chain %s is of type %v and not smartbft.Chain", channelID, reflect.TypeOf(cs.Chain))
 	return nil

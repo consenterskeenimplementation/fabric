@@ -1559,6 +1559,14 @@ func (c *Chain) StatusReport() (types.ConsensusRelation, types.Status) {
 	return c.consensusRelation, c.status
 }
 
+// IsLeader reports whether this node is currently the Raft leader for this
+// chain, based on the last leadership change observed locally. Read-only,
+// additive accessor (added for Skeen's dynamic coordinator selection) — does
+// not alter any consensus timing or behavior.
+func (c *Chain) IsLeader() bool {
+	return atomic.LoadUint64(&c.lastKnownLeader) == c.raftID
+}
+
 func (c *Chain) suspectEviction() bool {
 	if c.isRunning() != nil {
 		return false
