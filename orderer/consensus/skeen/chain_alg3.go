@@ -80,15 +80,15 @@ const (
 	// de portas efêmeras do Linux (32768–60999): uma conexão de saída qualquer podia pegar a porta antes de a
 	// réplica abri-la, e a réplica ficava sem o Algoritmo 3 (visto no teste local: o coordenador nunca propôs
 	// FINAL_LOCAL e o shard parou). Os scripts aplicam o netem nesta porta (gport+20000).
-	alg3PortOffset      = 20000
-	alg3FinalPrefix     = "SKFINAL_"
-	alg3StartPrefix     = "SKSTART_" // START reenviado por outro destino (relay), com a tx original dentro
-	alg3SeenWindow      = 50000      // blocos: janela determinística de deduplicação de START_LOCAL
-	alg3Tick            = 5 * time.Millisecond
-	alg3RetryEvery      = 250 * time.Millisecond
-	alg3ReproposeWait   = 2 * time.Second
-	alg3DoneTTL         = time.Minute
-	alg3MaxFinalItems   = 500
+	alg3PortOffset    = 20000
+	alg3FinalPrefix   = "SKFINAL_"
+	alg3StartPrefix   = "SKSTART_" // START reenviado por outro destino (relay), com a tx original dentro
+	alg3SeenWindow    = 50000      // blocos: janela determinística de deduplicação de START_LOCAL
+	alg3Tick          = 5 * time.Millisecond
+	alg3RetryEvery    = 250 * time.Millisecond
+	alg3ReproposeWait = 2 * time.Second
+	alg3DoneTTL       = time.Minute
+	alg3MaxFinalItems = 500
 )
 
 // Prazos de recuperação (variáveis para os testes encurtarem).
@@ -104,7 +104,46 @@ var (
 	// uma réplica que não é coordenadora e já aplicou o FINAL_LOCAL pede ao coordenador o DELIVER_LOCAL
 	// (certificados de ACK) se ele não chegou depois disto
 	alg3DlvPullAfter = 3 * time.Second
+	// Prazos adaptativos (25/11/2026). Sob fila funda, a latência normal passa dos prazos fixos acima e cada réplica
+	// reenviava START/NEED de txs que só estavam na fila (medido: 112 mil relays de START para 10 mil globais com
+	// admissão 4000), o que alongava a fila ainda mais. Agora o prazo da k-ésima tentativa por tx é
+	// max(prazo fixo, alg3AdaptMult × latência típica) × 2^k, limitado a alg3BackoffMax. A latência típica é a média
+	// móvel do tempo START→entrega nesta réplica. Só temporiza recuperação; não entra em decisão do protocolo.
+	alg3AdaptMult  = time.Duration(envIntParam("SKEEN_ALG3_ADAPT_MULT", 2))
+	alg3AdaptOn    = os.Getenv("SKEEN_ALG3_ADAPT") != "0"
+	alg3BackoffMax = time.Duration(envIntParam("SKEEN_ALG3_BACKOFF_MAX_MS", 20000)) * time.Millisecond
 )
+
+// alg3Wait: prazo da tentativa k (0 = a primeira) de uma recuperação cujo prazo fixo é base. Chamada com c.mutex.
+func (a *alg3State) alg3Wait(base time.Duration, k uint8) time.Duration {
+	if !alg3AdaptOn {
+		return base
+	}
+	d := base
+	if ad := alg3AdaptMult * a.latEWMA; ad > d {
+		d = ad
+	}
+	lim := alg3BackoffMax
+	if base > lim {
+		lim = base
+	}
+	for i := uint8(0); i < k && d < lim; i++ {
+		d *= 2
+	}
+	if d > lim {
+		d = lim
+	}
+	return d
+}
+
+// alg3Retry: tentativas de recuperação já feitas para uma tx (NEED do coordenador, relay de START, NEED DLV).
+type alg3Retry struct{ need, relay, dlv uint8 }
+
+func inc8(x *uint8) {
+	if *x < 30 {
+		*x++
+	}
+}
 
 func alg3Enabled() bool { return os.Getenv("SKEEN_ALG3") == "1" }
 
@@ -236,6 +275,9 @@ type alg3State struct {
 	admitted  map[string]time.Time   // txs que ocupam uma vaga do semáforo nesta réplica
 	waiting   map[string]int         // txs cujo START do cliente espera vaga aqui (relay delas é ignorado)
 	ackFin    map[string]Timestamp   // final[m] declarado pelo 1º certificado de ACK aceito (C3: os demais têm de bater)
+	dlvQ      []string               // txs que ficaram acked aqui desde o último DELIVER_LOCAL em lote (alg3FlushDLV)
+	latEWMA   time.Duration          // latência típica START→entrega aqui (média móvel, só para os prazos: alg3Wait)
+	retry     map[string]*alg3Retry  // tentativas de recuperação por tx pendente
 
 	// Votos desta réplica (TS_LOCAL/ACK_LOCAL), guardados para reenviar ao coordenador que os pedir — o voto
 	// vai só ao coordenador (artigo, l.12 e l.24); se ele mudar, o novo pede de novo (NEED do próprio grupo).
@@ -310,6 +352,7 @@ func newAlg3State(channelID string) *alg3State {
 		ackCerts: map[string]map[string]*alg3Cert{}, ownCerts: map[[32]byte]*alg3Cert{},
 		ready: map[string]bool{}, done: map[string]*alg3Done{}, relayedAt: map[string]time.Time{}, sentAt: map[[32]byte]time.Time{}, neededAt: map[string]time.Time{}, clientAt: map[string]time.Time{},
 		admit: make(chan struct{}, alg3MaxInflight), admitted: map[string]time.Time{}, waiting: map[string]int{},
+		retry:  map[string]*alg3Retry{},
 		ackFin: map[string]Timestamp{}, myVotes: map[[32]byte]*alg3Cert{}, myTSVote: map[string][32]byte{},
 		myACKVote: map[string][32]byte{}, coordOf: map[string]int{}, formed: map[[32]byte]time.Time{},
 		votes: map[[32]byte]*alg3VoteSet{}, idCache: map[string]msp.Identity{},
@@ -606,6 +649,9 @@ func (c *chain) alg3OnBlock(block *cb.Block) {
 				}
 				tx.finalDone = true
 				tx.finalAt = time.Now()
+				if rt := a.retry[m]; rt != nil {
+					rt.need = 0 // fase do ACK: tentativas contadas de novo
+				}
 				delete(a.ready, m)
 				c.final[m] = fin
 				c.addFinalBound(m, fin, tx.dest)
@@ -1041,6 +1087,7 @@ func (c *chain) alg3OnCert(ct *alg3Cert, verified, allowReply bool) {
 			c.acked[it.TxID] = true
 			c.markAcked(it.TxID, d)
 			ackedNow = true
+			a.dlvQ = append(a.dlvQ, it.TxID) // DELIVER_LOCAL em lote (alg3FlushDLV), se esta réplica coordena
 		}
 	}
 	if ackedNow {
@@ -1050,10 +1097,8 @@ func (c *chain) alg3OnCert(ct *alg3Cert, verified, allowReply bool) {
 	if len(replyTo) > 0 {
 		c.alg3SendCoord(ct.Group, alg3Msg{Type: "REPLY", From: c.channelID, Certs: derefCerts(replyTo)})
 	}
-	// DELIVER_LOCAL (linha 30): o coordenador repassa ao grupo os certificados de ACK
-	if ackedNow && ct.Kind == "ACK" && c.isCoordinator() {
-		c.alg3DeliverLocal(ct)
-	}
+	// DELIVER_LOCAL (linha 30): o coordenador repassa ao grupo os certificados de ACK — em lote, a cada volta do
+	// alg3Loop (alg3FlushDLV)
 }
 
 func derefCerts(cs []*alg3Cert) []alg3Cert {
@@ -1084,19 +1129,33 @@ func (c *chain) alg3AckCertsOf(ids []string) []*alg3Cert {
 	return certs
 }
 
-// alg3DeliverLocal: R-broadcast no grupo dos certificados de ACK que fecharam as txs de ct.
-func (c *chain) alg3DeliverLocal(ct *alg3Cert) {
-	ids := make([]string, 0, len(ct.Items))
-	for _, it := range ct.Items {
-		ids = append(ids, it.TxID)
-	}
+// alg3FlushDLV (linha 30, R-broadcast do DELIVER_LOCAL no grupo): o coordenador envia, numa mensagem por lote de até
+// alg3NeedChunk txs, os certificados de ACK (de todos os destinos) das txs que ficaram acked desde a volta anterior,
+// cada certificado uma vez só. 25/11/2026: antes era uma mensagem por certificado de ACK que chegava; os do CometBFT
+// chegam um por tx, e cada mensagem levava de novo o certificado inteiro do próprio grupo (k itens), que cada réplica
+// voltava a selar e percorrer — O(k²) por lote, o teto de ~400 globais/s entre Fabric e CometBFT.
+func (c *chain) alg3FlushDLV() {
+	a := c.a3
 	c.mutex.Lock()
-	certs := c.alg3AckCertsOf(ids)
+	ids := a.dlvQ
+	a.dlvQ = nil
 	c.mutex.Unlock()
-	msg := alg3Msg{Type: "DLV", From: c.channelID, Certs: derefCerts(certs), Src: c.a3.myID}
-	for r := 1; r <= c.a3.n; r++ {
-		if r != c.a3.myID {
-			c.alg3Send(alg3Addr(c.a3.shardIdx, r), msg)
+	if len(ids) == 0 || !c.isCoordinator() {
+		return
+	}
+	for i := 0; i < len(ids); i += alg3NeedChunk {
+		k := i + alg3NeedChunk
+		if k > len(ids) {
+			k = len(ids)
+		}
+		c.mutex.Lock()
+		certs := c.alg3AckCertsOf(ids[i:k])
+		c.mutex.Unlock()
+		msg := alg3Msg{Type: "DLV", From: c.channelID, Certs: derefCerts(certs), Src: a.myID}
+		for r := 1; r <= a.n; r++ {
+			if r != a.myID {
+				c.alg3Send(alg3Addr(a.shardIdx, r), msg)
+			}
 		}
 	}
 }
@@ -1158,11 +1217,15 @@ func (c *chain) alg3Delivered(m string) {
 	delete(a.myACKVote, m)
 	a.done[m] = &alg3Done{at: time.Now(), certs: own, acks: acks}
 	if tx := a.pending[m]; tx != nil {
+		if !tx.startedAt.IsZero() { // média móvel com peso 1/32 por amostra
+			a.latEWMA += (time.Since(tx.startedAt) - a.latEWMA) / 32
+		}
 		tx.env = nil
 		delete(a.pending, m)
 	}
 	delete(a.ready, m)
 	delete(a.relayedAt, m)
+	delete(a.retry, m)
 	c.txStates.Delete(m)
 }
 
@@ -1198,6 +1261,7 @@ func (c *chain) alg3Loop() {
 		if c.isCoordinator() {
 			c.alg3ProposeFinal()
 		}
+		c.alg3FlushDLV()
 	}
 }
 
@@ -1354,24 +1418,36 @@ func (c *chain) alg3Retransmit() {
 		if tx.env == nil {
 			continue
 		}
+		rt := a.retry[m]
+		if rt == nil {
+			rt = &alg3Retry{}
+			a.retry[m] = rt
+		}
 		if !coord {
-			if tx.finalDone && !c.acked[m] && now.Sub(tx.finalAt) >= alg3DlvPullAfter && now.Sub(a.neededAt[m]) >= alg3DlvPullAfter {
+			if tx.finalDone && !c.acked[m] && now.Sub(tx.finalAt) >= a.alg3Wait(alg3DlvPullAfter, 0) &&
+				now.Sub(a.neededAt[m]) >= a.alg3Wait(alg3DlvPullAfter, rt.dlv) {
 				if a.neededAt[m].IsZero() {
 					dlv = append(dlv, m) // 1ª vez: ao coordenador
 				} else {
 					dlvTodos = append(dlvTodos, m) // de novo: a todas (o coordenador pode ter caído)
 				}
 				a.neededAt[m] = now
+				inc8(&rt.dlv)
 			}
 			continue
 		}
-		if now.Sub(tx.startedAt) < alg3RelayAfter || now.Sub(a.neededAt[m]) < alg3RelayAfter {
+		desde := tx.startedAt // fase do ACK: o prazo conta do FINAL_LOCAL aplicado aqui
+		if tx.finalDone {
+			desde = tx.finalAt
+		}
+		if now.Sub(desde) < a.alg3Wait(alg3RelayAfter, 0) || now.Sub(a.neededAt[m]) < a.alg3Wait(alg3RelayAfter, rt.need) {
 			continue
 		}
 		kind, store, idx := "TS", a.tsCerts[m], a.myTSVote
 		if tx.finalDone {
 			kind, store, idx = "ACK", a.ackCerts[m], a.myACKVote
 		}
+		pediu := false
 		for _, g := range tx.dest {
 			if store[g] != nil {
 				continue
@@ -1382,17 +1458,22 @@ func (c *chain) alg3Retransmit() {
 			need[g][kind] = append(need[g][kind], m)
 			alg3NeedSent.Add(1)
 			a.neededAt[m] = now
+			pediu = true
 			if g == c.channelID {
 				if d, ok := idx[m]; ok && a.myVotes[d] != nil {
 					refeed[d] = a.myVotes[d]
 				}
 			}
-			if kind == "TS" && g != c.channelID && now.Sub(tx.startedAt) >= alg3RelayStartAfter &&
-				now.Sub(a.relayedAt[m]) >= alg3RelayStartAfter {
+			if kind == "TS" && g != c.channelID && now.Sub(tx.startedAt) >= a.alg3Wait(alg3RelayStartAfter, 0) &&
+				now.Sub(a.relayedAt[m]) >= a.alg3Wait(alg3RelayStartAfter, rt.relay) {
 				relays[shardIndex(g)] = append(relays[shardIndex(g)], tx.env)
 				alg3RelaySent.Add(1)
 				a.relayedAt[m] = now
+				inc8(&rt.relay)
 			}
+		}
+		if pediu {
+			inc8(&rt.need)
 		}
 	}
 	for m, t := range a.neededAt {

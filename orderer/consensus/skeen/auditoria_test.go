@@ -53,6 +53,11 @@ func TestAudDestMalformadoBloqueia(t *testing.T) {
 				for _, g := range gs {
 					g.reps[g.lider].alg3ProposeFinal()
 				}
+				for _, g := range gs { // como o alg3Loop: DELIVER_LOCAL em lote
+					for _, r := range g.reps {
+						r.alg3FlushDLV()
+					}
+				}
 				rede.bombeia(rng)
 			}
 			n1, n2 := len(entregas[gs[0].reps[0]]), len(entregas[gs[1].reps[0]])

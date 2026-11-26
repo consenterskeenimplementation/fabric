@@ -121,6 +121,11 @@ func TestRevisorF14TrocaAposFinal(t *testing.T) {
 		for _, g := range gs {
 			g.reps[g.lider].alg3ProposeFinal()
 		}
+		for _, g := range gs { // como o alg3Loop: DELIVER_LOCAL em lote
+			for _, r := range g.reps {
+				r.alg3FlushDLV()
+			}
+		}
 		rede.bombeia(rng)
 		for _, g := range gs {
 			for _, r := range g.reps {

@@ -166,6 +166,11 @@ func rodaAte(t *testing.T, gs []*a3Grupo, rede *a3Rede, rng *rand.Rand, fim func
 		for _, g := range gs {
 			g.reps[g.lider].alg3ProposeFinal()
 		}
+		for _, g := range gs { // como o alg3Loop: DELIVER_LOCAL em lote
+			for _, r := range g.reps {
+				r.alg3FlushDLV()
+			}
+		}
 		rede.bombeia(rng)
 		for _, g := range gs { // como o alg3Loop: toda réplica roda a recuperação (só age passado o prazo)
 			for _, r := range g.reps {
@@ -244,9 +249,10 @@ func TestAlg3OrdemGlobal(t *testing.T) {
 
 // prazosCurtos zera os prazos de recuperação durante o teste (a simulação roda em milissegundos).
 func prazosCurtos(t *testing.T) {
-	ra, dp := alg3RelayAfter, alg3DlvPullAfter
-	alg3RelayAfter, alg3DlvPullAfter = 0, 0
-	t.Cleanup(func() { alg3RelayAfter, alg3DlvPullAfter = ra, dp })
+	ra, dp, bm := alg3RelayAfter, alg3DlvPullAfter, alg3BackoffMax
+	// prazos adaptativos limitados a 2 ms: o recuo exponencial é exercitado, mas cabe no laço do teste
+	alg3RelayAfter, alg3DlvPullAfter, alg3BackoffMax = 0, 0, 2*time.Millisecond
+	t.Cleanup(func() { alg3RelayAfter, alg3DlvPullAfter, alg3BackoffMax = ra, dp, bm })
 }
 
 // Troca de coordenador no meio: os votos foram só ao coordenador antigo; o novo pede às réplicas os votos
@@ -377,4 +383,33 @@ func TestAlg3ControleDeFluxo(t *testing.T) {
 	rodaAte(t, gs, rede, rng, todosEntregaram(gs, entregas, 3), nil)
 	mesmaOrdem(t, gs, entregas)
 	_ = lider2
+}
+
+// Prazos adaptativos (25/11/2026): max(fixo, 2 × latência típica) × 2^k, limitado; desligados, o fixo de sempre.
+func TestAlg3PrazoAdaptativo(t *testing.T) {
+	a := &alg3State{}
+	if d := a.alg3Wait(3*time.Second, 0); d != 3*time.Second {
+		t.Fatalf("sem latência medida, 1ª tentativa = prazo fixo; veio %v", d)
+	}
+	a.latEWMA = 4 * time.Second
+	if d := a.alg3Wait(3*time.Second, 0); d != 8*time.Second {
+		t.Fatalf("latência típica 4 s: 1ª tentativa = 8 s; veio %v", d)
+	}
+	if d := a.alg3Wait(3*time.Second, 1); d != 16*time.Second {
+		t.Fatalf("2ª tentativa = 16 s; veio %v", d)
+	}
+	if d := a.alg3Wait(3*time.Second, 10); d != alg3BackoffMax {
+		t.Fatalf("limite = %v; veio %v", alg3BackoffMax, d)
+	}
+	a.latEWMA = 0
+	if d := a.alg3Wait(time.Second, 3); d != 8*time.Second {
+		t.Fatalf("recuo sem latência: 1 s × 2^3 = 8 s; veio %v", d)
+	}
+	velho := alg3AdaptOn
+	alg3AdaptOn = false
+	defer func() { alg3AdaptOn = velho }()
+	a.latEWMA = 4 * time.Second
+	if d := a.alg3Wait(3*time.Second, 5); d != 3*time.Second {
+		t.Fatalf("desligado: prazo fixo; veio %v", d)
+	}
 }
