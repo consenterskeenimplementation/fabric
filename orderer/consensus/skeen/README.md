@@ -49,6 +49,7 @@ Go 1.26.1 (as required by `go.mod`).
 | `SKEEN_ALG3_GROUPS` | Exact set of existing groups (used when channels live on another platform) |
 | `SKEEN_HOSTS`, `SKEEN_HOST_IP` | Address of the replicas of each channel (one site per channel in the WAN runs) |
 | `SKEEN_FOREIGN` | Ed25519 keys of a foreign group (CometBFT validators) for the cross-platform prototype |
+| `SKEEN_FOREIGN_MAX_ENV_BYTES` | Maximum client envelope size of a cross-platform transaction (default 256 KiB; must match the CometBFT side) |
 | `SKEEN_ALG3_MAX_INFLIGHT`, `SKEEN_REQUEST_POOL_SIZE` | Admission control (same limit as SmartBFT's request pool) |
 | `SKEEN_BATCH_SIZE`, `SKEEN_BATCH_TIMEOUT_MS`, `SKEEN_CFT_BATCH_*`, `SKEEN_BFT_BATCH_*` | Batching of the underlying consensus |
 | `SKEEN_TXTIMING=1`, `SKEEN_ALG3_STATS=1`, `SKEEN_ALG3_SEQDIR` | Latency marks, protocol statistics, delivery order per replica (used by the verifiers) |

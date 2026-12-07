@@ -51,10 +51,12 @@ package skeen
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"os"
@@ -67,12 +69,14 @@ import (
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
+	mspproto "github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric/common/channelconfig"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/orderer/common/txtiming"
 	"github.com/hyperledger/fabric/orderer/consensus"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/vmihailenco/msgpack/v5"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -295,7 +299,11 @@ type alg3State struct {
 	idMu    sync.Mutex
 	mspMgr  msp.MSPManager
 	idCache map[string]msp.Identity
-	okCerts sync.Map // digest+assinaturas já verificados -> true
+	// consenterIDs (B1/C6, 03/12/2026): identidades canônicas (MSP + hash do certificado) dos consenters do canal
+	// (ConsenterMapping do bloco 0). Só elas assinam votos e certificados. Vazio (configuração sem consenters) = nenhuma;
+	// nil só nos testes que montam o mspMgr à mão.
+	consenterIDs map[string]bool
+	okCerts      sync.Map // digest+assinaturas já verificados -> true
 
 	inbox chan alg3Msg
 
@@ -310,7 +318,7 @@ type alg3State struct {
 
 type alg3VoteSet struct {
 	cert    alg3Cert
-	signers map[string][]byte
+	signers map[string]alg3Sig // chave = identidade canônica do signatário (alg3SignerKey, B1)
 	at      time.Time
 }
 
@@ -544,7 +552,10 @@ func (c *chain) alg3OnBlock(block *cb.Block) {
 			// destino inválido (C4): ignorada de forma determinística por todas as réplicas
 		default:
 			if d := crossDest(chdr.TxId); d != nil {
-				if contains(d, c.channelID) {
+				// global com cliente fora do formato comum aos dois lados (alg3ClientIDOK): ignorada de forma
+				// determinística por todas as réplicas, como um destino inválido (C4)
+				if contains(d, c.channelID) && (!a.proofSig || alg3ClientIDOK(env)) &&
+					!(alg3HasForeign(d) && len(data) > alg3MaxForeignEnv) { // R1: determinístico, pelo tamanho no bloco
 					txs = append(txs, blockTx{kind: 0, id: chdr.TxId, dest: d, env: env})
 				}
 			} else if chdr.TxId != "" {
@@ -812,6 +823,27 @@ func (c *chain) alg3Identity(raw []byte) msp.Identity {
 			return nil
 		}
 		a.mspMgr = bundle.MSPManager()
+		a.consenterIDs = map[string]bool{} // sem OrdererConfig ou sem consenters: ninguém assina (falha fechada)
+		if oc, ok := bundle.OrdererConfig(); ok {
+			for _, cs := range oc.Consenters() {
+				raw, err := proto.Marshal(&mspproto.SerializedIdentity{Mspid: cs.MspId, IdBytes: cs.Identity})
+				if err != nil {
+					continue
+				}
+				if id, err := a.mspMgr.DeserializeIdentity(raw); err == nil {
+					ii := id.GetIdentifier()
+					a.consenterIDs[ii.Mspid+"\x00"+ii.Id] = true
+				}
+			}
+		}
+	}
+	// B1 (revisor, 03/12/2026): o DeserializeIdentity aceita o mesmo certificado com bytes a mais depois do PEM; uma
+	// réplica mandava o mesmo voto com duas serializações e contava como dois signatários. Só vale a serialização bem
+	// formada (IsWellFormed, a mesma regra da validação de transações do Fabric).
+	sid := &mspproto.SerializedIdentity{}
+	if proto.Unmarshal(raw, sid) != nil || a.mspMgr.IsWellFormed(sid) != nil {
+		a.idCache[string(raw)] = nil
+		return nil
 	}
 	id, err := a.mspMgr.DeserializeIdentity(raw)
 	if err != nil || id.Validate() != nil {
@@ -822,11 +854,76 @@ func (c *chain) alg3Identity(raw []byte) msp.Identity {
 	return id
 }
 
+// alg3ClientIDOK (revisão 3 do revisor, 03/12/2026): formato da identidade do cliente de uma tx global, o MESMO critério
+// do CometBFT (verifyClientEnvelope, cometbft/skeenabci/fabricwire.go): id_bytes é exatamente um bloco PEM CERTIFICATE,
+// começando por "-----BEGIN" e sem nada depois. O Broadcast do Fabric só chama DeserializeIdentity, que aceita bytes
+// depois do PEM; uma global aceita aqui e recusada pelo outro grupo travaria este canal. Determinístico (só os bytes).
+// Aplicado com provas assinadas (SKEEN_ALG3_PROOF=sig, o modo entre plataformas); sem provas, todos os grupos usam este
+// mesmo código e aceitam o mesmo conjunto.
+func alg3ClientIDOK(env *cb.Envelope) bool {
+	if env == nil {
+		return false
+	}
+	pl, err := protoutil.UnmarshalPayload(env.Payload)
+	if err != nil || pl.Header == nil {
+		return false
+	}
+	shdr, err := protoutil.UnmarshalSignatureHeader(pl.Header.SignatureHeader)
+	if err != nil {
+		return false
+	}
+	sid := &mspproto.SerializedIdentity{}
+	if proto.Unmarshal(shdr.Creator, sid) != nil || !bytes.HasPrefix(sid.IdBytes, []byte("-----BEGIN")) {
+		return false
+	}
+	blk, rest := pem.Decode(sid.IdBytes)
+	return blk != nil && blk.Type == "CERTIFICATE" && len(rest) == 0
+}
+
+// alg3OrdererIdentity (B1/C6, 03/12/2026): identidade válida de um consenter do canal — a única que assina votos e
+// certificados do protocolo. Antes bastava ser do MSP dos orderers, e o cliente (Admin@example.com, também do
+// OrdererMSP) contava como signatário. A identidade do cliente (relay de START, alg3InnerStart) continua com
+// alg3Identity.
+func (c *chain) alg3OrdererIdentity(raw []byte) msp.Identity {
+	// Revisão 2 (03/12): o pem.Decode (e o IsWellFormed) pula bytes ANTES do PEM; a serialização de um signatário tem de
+	// começar pelo PEM (forma canônica). Só para signatários: o cliente segue alg3ClientIDOK, igual ao CometBFT.
+	sid := &mspproto.SerializedIdentity{}
+	if proto.Unmarshal(raw, sid) != nil || !bytes.HasPrefix(sid.IdBytes, []byte("-----BEGIN")) {
+		return nil
+	}
+	id := c.alg3Identity(raw)
+	if id == nil {
+		return nil
+	}
+	c.a3.idMu.Lock()
+	cs := c.a3.consenterIDs
+	c.a3.idMu.Unlock()
+	ii := id.GetIdentifier()
+	if cs != nil && !cs[ii.Mspid+"\x00"+ii.Id] {
+		return nil
+	}
+	return id
+}
+
+// alg3SignerKey (B1, 03/12/2026): quem assinou, de forma canônica: MSP + hash do certificado (GetIdentifier), e não os
+// bytes da serialização. Sem provas (Skeen-puro) é o próprio ID. ok=false: identidade inválida.
+func (c *chain) alg3SignerKey(raw []byte) (string, bool) {
+	if !c.a3.proofSig {
+		return string(raw), len(raw) > 0
+	}
+	id := c.alg3OrdererIdentity(raw)
+	if id == nil {
+		return "", false
+	}
+	ii := id.GetIdentifier()
+	return ii.Mspid + "\x00" + ii.Id, true
+}
+
 func (c *chain) alg3VerifySig(d [32]byte, s alg3Sig) bool {
 	if !c.a3.proofSig {
 		return len(s.ID) > 0
 	}
-	id := c.alg3Identity(s.ID)
+	id := c.alg3OrdererIdentity(s.ID)
 	return id != nil && id.Verify(d[:], s.Sig) == nil
 }
 
@@ -852,6 +949,22 @@ func parseAlg3Foreign(s string) map[string][]ed25519.PublicKey {
 		}
 	}
 	return out
+}
+
+// alg3MaxForeignEnv (R1, revisor 04/12/2026): tamanho máximo (bytes) do envelope do cliente de uma global que tem destino
+// em outra plataforma (grupo em SKEEN_FOREIGN). O CometBFT recusa tx acima de 1 MiB no mempool e 1 MB no corpo da RPC, e
+// o START leva o envelope em base64 (no relay, duas vezes): um envelope aceito aqui e grande demais lá ganhava timestamp
+// neste canal e nunca no outro. O mesmo limite (mesma variável e o mesmo padrão) vale no CometBFT (startOK).
+var alg3MaxForeignEnv = envIntParam("SKEEN_FOREIGN_MAX_ENV_BYTES", 256<<10)
+
+// alg3HasForeign: algum destino é grupo de outra plataforma?
+func alg3HasForeign(dest []string) bool {
+	for _, g := range dest {
+		if _, ok := alg3Foreign[g]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // alg3VerifyForeign: certificado de um grupo estrangeiro: f+1 assinaturas ed25519 válidas e distintas sobre o mesmo
@@ -882,15 +995,19 @@ func (c *chain) alg3VerifyCert(ct *alg3Cert) bool {
 	if _, ok := c.a3.okCerts.Load(key); ok {
 		return true
 	}
-	distinct := map[string]bool{}
+	distinct := map[string]bool{} // por identidade canônica (B1), não pelos bytes de Sig.ID
 	for _, s := range ct.Sigs {
-		if distinct[string(s.ID)] {
+		k, ok := c.alg3SignerKey(s.ID)
+		if !ok {
+			return false
+		}
+		if distinct[k] {
 			continue
 		}
 		if !c.alg3VerifySig(d, s) {
 			return false
 		}
-		distinct[string(s.ID)] = true
+		distinct[k] = true
 	}
 	if len(distinct) < c.a3.quorum() {
 		return false
@@ -978,11 +1095,12 @@ func (c *chain) alg3OnVote(v alg3Cert) {
 	}
 	vs := a.votes[d]
 	if vs == nil {
-		vs = &alg3VoteSet{cert: v, signers: map[string][]byte{}, at: time.Now()}
+		vs = &alg3VoteSet{cert: v, signers: map[string]alg3Sig{}, at: time.Now()}
 		vs.cert.Sigs = nil
 		a.votes[d] = vs
 	}
-	vs.signers[string(v.Sigs[0].ID)] = v.Sigs[0].Sig
+	k, _ := c.alg3SignerKey(v.Sigs[0].ID) // válida: alg3VerifySig acabou de aceitá-la
+	vs.signers[k] = v.Sigs[0]             // B1: uma entrada por signatário real, qualquer que seja a serialização
 	if len(vs.signers) < a.quorum() {
 		a.votesMu.Unlock()
 		return
@@ -990,8 +1108,8 @@ func (c *chain) alg3OnVote(v alg3Cert) {
 	a.formed[d] = time.Now()
 	cert := vs.cert
 	cert.sealed = false
-	for id, s := range vs.signers {
-		cert.Sigs = append(cert.Sigs, alg3Sig{ID: []byte(id), Sig: s})
+	for _, s := range vs.signers {
+		cert.Sigs = append(cert.Sigs, s)
 	}
 	sort.Slice(cert.Sigs, func(i, j int) bool { return string(cert.Sigs[i].ID) < string(cert.Sigs[j].ID) })
 	cert.seal()
@@ -1732,6 +1850,9 @@ func (c *chain) alg3InnerStart(raw []byte) (*cb.Envelope, string, bool) {
 	if d == nil || !contains(d, c.channelID) || !contains(d, chdr.ChannelId) {
 		return nil, "", false
 	}
+	if alg3HasForeign(d) && len(raw) > alg3MaxForeignEnv { // R1: o mesmo limite do START direto e do CometBFT
+		return nil, "", false
+	}
 	if c.a3.proofSig {
 		shdr, err := protoutil.UnmarshalSignatureHeader(pl.Header.SignatureHeader)
 		if err != nil {
@@ -1742,6 +1863,9 @@ func (c *chain) alg3InnerStart(raw []byte) (*cb.Envelope, string, bool) {
 			return nil, "", false
 		}
 	}
+	if c.a3.proofSig && !alg3ClientIDOK(inner) { // revisão 3: mesmo critério do START direto e do CometBFT
+		return nil, "", false
+	}
 	return inner, chdr.TxId, true
 }
 
@@ -1750,6 +1874,12 @@ func (c *chain) alg3InnerStart(raw []byte) (*cb.Envelope, string, bool) {
 func (c *chain) alg3Order(env *cb.Envelope, dest []string, configSeq uint64) error {
 	if len(dest) <= 1 {
 		return c.innerChain.Order(env, configSeq)
+	}
+	if alg3HasForeign(dest) && proto.Size(env) > alg3MaxForeignEnv { // R1: seria ignorada no bloco
+		return fmt.Errorf("skeen: envelope de %d bytes acima do limite de %d para destino em outra plataforma", proto.Size(env), alg3MaxForeignEnv)
+	}
+	if c.a3.proofSig && !alg3ClientIDOK(env) { // antes da vaga do controle de fluxo: seria ignorada no bloco (revisão 3)
+		return fmt.Errorf("skeen: identidade do cliente fora do formato (um único bloco PEM CERTIFICATE)")
 	}
 	txID := ""
 	if pl, e := protoutil.UnmarshalPayload(env.Payload); e == nil && pl.Header != nil {

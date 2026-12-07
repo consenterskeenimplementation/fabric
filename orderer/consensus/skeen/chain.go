@@ -332,7 +332,12 @@ type skeenConsenter struct {
 
 func New(inner *smartbft.Consenter, innerRaft *etcdraft.Consenter) consensus.Consenter {
 	serverOnce.Do(func() {
-		go startNetworkServer()
+		// B2 (revisor, 03/12/2026): a porta do protocolo anterior ao Algoritmo 3 (gRPC+10000) não tem autenticação; no
+		// modo Algoritmo 3 com consenso ela não é aberta (o protocolo usa só a porta gRPC+20000, com certificados f+1).
+		// Mesma condição que cria c.a3 em HandleChain; o Skeen-puro (sem motor) continua usando esta porta.
+		if !(alg3Enabled() && (os.Getenv("SKEEN_BFT_ENGINE") == "smartbft" || os.Getenv("SKEEN_CFT_ENGINE") == "etcdraft")) {
+			go startNetworkServer()
+		}
 		// Profiling de contenção de mutex/lock — desligado por padrão (custo
 		// de runtime não-zero mesmo sem contenção real). Habilitado só para
 		// investigação pontual via SKEEN_PROFILE_MUTEX=1 (usar junto com
@@ -1210,6 +1215,11 @@ func (c *chain) selfAckAndPropagate(txIDs []string, dest []string) {
 // =============================================================================
 
 func (c *chain) handleMessage(msg SkeenMsg) {
+	// B2: no modo Algoritmo 3 nenhuma mensagem do protocolo anterior é aceita (não têm prova; uma LOCAL-TS forjada
+	// fixava final[m] e acked e fazia a réplica entregar sem consenso nem certificado).
+	if c.a3 != nil {
+		return
+	}
 	// Coordenador dinâmico (opt-in): como toda mensagem cross-shard agora é
 	// enviada a TODAS as réplicas candidatas do shard destino (ver
 	// destReplicaCount/broadcast), só a réplica que É atualmente a
